@@ -2,6 +2,21 @@ import AppKit
 import Foundation
 import SwiftUI
 
+/// The single bottom drawer slot; opening one replaces whatever was there.
+enum DrawerContent: Equatable {
+    case changes
+    case commit(GitGraphRow)
+    case error(title: String, message: String)
+}
+
+struct ToastMessage: Identifiable, Equatable {
+    var id = UUID()
+    var text: String
+    var isError = false
+    /// Full error text, shown in the drawer via "Details".
+    var details: String?
+}
+
 @MainActor
 final class AppViewModel: ObservableObject {
     @Published var repositories: [Repository]
@@ -12,24 +27,41 @@ final class AppViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var isShowingSettings: Bool
     @Published var commitLimit: Int
+    @Published private(set) var showCheckpoints: Bool
+    @Published private(set) var historyScope: HistoryScope
+    @Published private(set) var checkpointCount = 0
 
     @Published var syncAction: SyncAction?
-    @Published var syncMessage: String?
-    @Published var syncFailed = false
+    @Published var toast: ToastMessage?
+    @Published var drawer: DrawerContent?
+    @Published private(set) var commitDetail: CommitDetail?
+    @Published private(set) var commitDetailError: String?
+    /// The repository changed on disk while the user was reading; refresh waits for a click.
+    @Published private(set) var hasPendingUpdate = false
+    @Published var isSearching = false
+    /// Reported by the graph; not published because it only gates background refreshes.
+    var isGraphScrolled = false
+
+    var historyOptions: HistoryOptions {
+        HistoryOptions(scope: historyScope, showCheckpoints: showCheckpoints)
+    }
+
+    var selectedCommitHash: String? {
+        if case let .commit(row) = drawer { return row.fullHash }
+        return nil
+    }
 
     func synchronize(_ action: SyncAction, target: SyncTarget, repository: Repository) async {
         guard syncAction == nil else { return }
         syncAction = action
-        syncMessage = nil
-        syncFailed = false
+        toast = nil
         do {
             try await gitService.synchronize(action, repository: repository, expected: target)
-            syncMessage = "\(repository.displayName): \(action.rawValue) completed."
+            showToast(ToastMessage(text: "\(action.rawValue) completed"))
         } catch {
-            syncFailed = true
-            syncMessage = error.localizedDescription
+            showToast(ToastMessage(text: "\(action.rawValue) failed", isError: true, details: error.localizedDescription))
         }
-        await refreshSelectedRepository()
+        await refreshSelectedRepository(resetScroll: false)
         syncAction = nil
     }
 
@@ -38,6 +70,56 @@ final class AppViewModel: ObservableObject {
         return try await gitService.target(for: repository)
     }
 
+    /// Successes fade on their own; failures stay until dismissed so the reason is never missed.
+    func showToast(_ message: ToastMessage) {
+        toast = message
+        guard !message.isError else { return }
+        Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if toast?.id == message.id { toast = nil }
+        }
+    }
+
+    func showToastDetails() {
+        guard let toast else { return }
+        drawer = .error(title: toast.text, message: toast.details ?? toast.text)
+        self.toast = nil
+    }
+
+    func copyToPasteboard(_ text: String, label: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showToast(ToastMessage(text: "Copied \(label)"))
+    }
+
+    // MARK: - Drawer
+
+    func toggleChangesDrawer() {
+        drawer = drawer == .changes ? nil : .changes
+    }
+
+    func showCommit(_ row: GitGraphRow) {
+        if selectedCommitHash == row.fullHash {
+            drawer = nil
+            return
+        }
+        drawer = .commit(row)
+        commitDetail = nil
+        commitDetailError = nil
+        guard let repository = selectedRepository else { return }
+        Task {
+            do {
+                let detail = try await gitService.commitDetail(for: repository, hash: row.fullHash)
+                guard selectedCommitHash == row.fullHash else { return }
+                commitDetail = detail
+            } catch {
+                guard selectedCommitHash == row.fullHash else { return }
+                commitDetailError = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - History
 
     @Published var historyQuery = ""
     @Published var historySearchField: HistorySearchField = .message
@@ -46,49 +128,171 @@ final class AppViewModel: ObservableObject {
     @Published var historyError: String?
     @Published var historyIdentity = UUID()
     private var historyGeneration = UUID()
-    private var historyRevisions: [String]?
+    private var historyContext: HistoryContext?
     private var historyRows: [GitGraphRow] = []
+
+    private var trimmedQuery: String {
+        historyQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func setShowCheckpoints(_ newValue: Bool) {
+        guard newValue != showCheckpoints else { return }
+        showCheckpoints = newValue
+        saveSettings()
+        Task { await resetHistory() }
+    }
+
+    func setHistoryScope(_ newValue: HistoryScope) {
+        guard newValue != historyScope else { return }
+        historyScope = newValue
+        saveSettings()
+        Task { await resetHistory() }
+    }
+
+    private var searchDebounce: Task<Void, Never>?
+
+    /// Debounced so typing does not run one `git log` per keystroke.
+    func scheduleSearch() {
+        searchDebounce?.cancel()
+        searchDebounce = Task {
+            do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            await resetHistory()
+        }
+    }
+
+    func closeSearch() {
+        isSearching = false
+        historyQuery = ""
+    }
+
+    /// Recreates the graph at the top; the fresh view reports no scroll until the user scrolls again.
+    private func resetGraphPosition() {
+        historyIdentity = UUID()
+        isGraphScrolled = false
+    }
 
     func resetHistory() async {
         historyGeneration = UUID()
-        historyIdentity = UUID()
+        resetGraphPosition()
         historyLoading = false
         historyHasMore = true
         historyError = nil
-        historyRevisions = nil
+        historyContext = nil
         historyRows = []
         currentSnapshot?.graphRows = []
         currentSnapshot?.graphEdges = []
-        currentSnapshot?.graphText = "Searching history…"
+        currentSnapshot?.graphText = trimmedQuery.isEmpty ? "Loading history…" : "Searching history…"
         await loadMoreHistory()
     }
 
     func loadMoreHistory() async {
         guard !historyLoading, historyHasMore, let repository = selectedRepository,
-              currentSnapshot?.repositoryID == repository.id else { return }
+              currentSnapshot?.repositoryID == repository.id, currentSnapshot?.errorMessage == nil else { return }
         let generation = historyGeneration
         historyLoading = true
         historyError = nil
         let query = historyQuery
         let field = historySearchField
+        let options = historyOptions
         do {
-            let page = try await gitService.history(for: repository, revisions: historyRevisions,
+            let page = try await gitService.history(for: repository, context: historyContext, options: options,
                 offset: historyRows.count, limit: commitLimit, query: query, field: field)
             guard generation == historyGeneration, selectedRepositoryID == repository.id,
-                  query == historyQuery, field == historySearchField else { return }
-            historyRevisions = page.revisions
+                  query == historyQuery, field == historySearchField, options == historyOptions else { return }
+            historyContext = page.context
+            checkpointCount = page.context.checkpointCount
             var known = Set(historyRows.map(\.fullHash))
             historyRows += page.rows.filter { known.insert($0.fullHash).inserted }
-            let layout = gitService.arrangeHistory(historyRows, filtered: !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            let layout = gitService.arrangeHistory(historyRows, filtered: !trimmedQuery.isEmpty)
             currentSnapshot?.graphRows = layout.rows
             currentSnapshot?.graphEdges = layout.edges
-            currentSnapshot?.graphText = query.isEmpty ? "No commits yet." : "No matching commits."
+            currentSnapshot?.graphText = trimmedQuery.isEmpty ? "No commits yet." : "No matching commits."
+            currentSnapshot?.checkpointCount = page.context.checkpointCount
             historyHasMore = page.hasMore
         } catch {
             guard generation == historyGeneration, selectedRepositoryID == repository.id else { return }
             historyError = error.localizedDescription
         }
         if generation == historyGeneration { historyLoading = false }
+    }
+
+    // MARK: - Automatic refresh
+
+    private var watcher: GitDirectoryWatcher?
+    private var watchedRepositoryID: UUID?
+    private var isPopoverVisible = false
+    private var changeCheck: Task<Void, Never>?
+    private var changeCheckQueued = false
+
+    func popoverDidAppear() {
+        isPopoverVisible = true
+        updateWatcher()
+        Task { await refreshAll() }
+    }
+
+    func popoverDidDisappear() {
+        isPopoverVisible = false
+        updateWatcher()
+    }
+
+    func applyPendingUpdate() {
+        Task { await refreshSelectedRepository() }
+    }
+
+    /// Watches the selected repository's git directory only while the popover is on screen.
+    private func updateWatcher() {
+        let target = isPopoverVisible ? selectedRepository : nil
+        guard target?.id != watchedRepositoryID || (target == nil && watcher != nil) else { return }
+        watcher?.stop()
+        watcher = nil
+        watchedRepositoryID = target?.id
+        guard let target else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            let directories = await gitService.gitDirectories(for: target)
+            guard watchedRepositoryID == target.id, watcher == nil, !directories.isEmpty else { return }
+            let newWatcher = GitDirectoryWatcher(directories: directories) { [weak self] in
+                Task { @MainActor in self?.repositoryDidChangeOnDisk() }
+            }
+            watcher = newWatcher
+            newWatcher.start()
+        }
+    }
+
+    private func repositoryDidChangeOnDisk() {
+        guard changeCheck == nil else {
+            changeCheckQueued = true
+            return
+        }
+        changeCheck = Task {
+            repeat {
+                changeCheckQueued = false
+                await checkForExternalChange()
+            } while changeCheckQueued && !Task.isCancelled
+            changeCheck = nil
+        }
+    }
+
+    private func checkForExternalChange() async {
+        // Our own refresh or sync will pick the change up; wait for it instead of racing it.
+        var waited = 0
+        while (isLoading || syncAction != nil || historyLoading) && waited < 80 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            waited += 1
+        }
+        guard isPopoverVisible, let repository = selectedRepository,
+              let snapshot = currentSnapshot, snapshot.repositoryID == repository.id,
+              let token = await gitService.changeToken(for: repository),
+              selectedRepositoryID == repository.id, token != snapshot.changeToken else { return }
+        // Never move the list under a user who is reading older pages, searching or inspecting.
+        let isAtRest = historyRows.count <= commitLimit && trimmedQuery.isEmpty && !isSearching
+            && drawer == nil && !isGraphScrolled
+        if isAtRest {
+            await refreshSelectedRepository(resetScroll: false)
+        } else {
+            hasPendingUpdate = true
+        }
     }
 
     private let store: RepositoryStore
@@ -105,6 +309,8 @@ final class AppViewModel: ObservableObject {
         self.repositories = settings.repositories
         self.selectedRepositoryID = settings.selectedRepositoryID
         self.commitLimit = settings.commitLimit
+        self.showCheckpoints = settings.showCheckpoints
+        self.historyScope = settings.historyScope
         self.currentSnapshot = nil
         self.summariesByRepositoryID = [:]
         self.isLoading = false
@@ -202,6 +408,9 @@ final class AppViewModel: ObservableObject {
         historyLoading = false
         selectedRepositoryID = repository.id
         currentSnapshot = nil
+        drawer = nil
+        toast = nil
+        hasPendingUpdate = false
         saveSettings()
 
         Task {
@@ -211,11 +420,14 @@ final class AppViewModel: ObservableObject {
 
     private var refreshGeneration = UUID()
 
-    func refreshSelectedRepository() async {
+    /// Reloads status and the first history page in one pass.
+    /// `resetScroll: false` keeps the list in place (background refreshes).
+    func refreshSelectedRepository(resetScroll: Bool = true) async {
         let refresh = UUID()
         refreshGeneration = refresh
         historyGeneration = UUID()
         historyLoading = false
+        updateWatcher()
         guard let repository = selectedRepository else {
             currentSnapshot = nil
             isLoading = false
@@ -226,7 +438,12 @@ final class AppViewModel: ObservableObject {
         isLoading = true
         errorMessage = nil
 
-        let snapshot = await gitService.snapshot(for: repository, commitLimit: commitLimit)
+        let options = historyOptions
+        let isSearch = !trimmedQuery.isEmpty
+        // Replacing several loaded pages with page one in place would silently shorten the list.
+        let keepPosition = !resetScroll && historyRows.count <= commitLimit
+        let snapshot = await gitService.snapshot(for: repository, commitLimit: commitLimit,
+                                                 options: options, includeHistory: !isSearch)
         guard refresh == refreshGeneration, selectedRepositoryID == repositoryID else { return }
         summariesByRepositoryID[repositoryID] = RepositorySummary(
             repositoryID: snapshot.repositoryID,
@@ -238,12 +455,21 @@ final class AppViewModel: ObservableObject {
             updatedAt: snapshot.updatedAt
         )
 
-        if selectedRepositoryID == repositoryID {
-            currentSnapshot = snapshot
-        }
-
+        currentSnapshot = snapshot
+        checkpointCount = snapshot.checkpointCount
+        hasPendingUpdate = false
         isLoading = false
-        await resetHistory()
+
+        // The snapshot already carries page one; only searches (or settings changed mid-flight) query again.
+        if snapshot.errorMessage == nil, isSearch || !trimmedQuery.isEmpty || options != historyOptions {
+            await resetHistory()
+            return
+        }
+        historyRows = snapshot.graphRows
+        historyContext = snapshot.historyContext
+        historyHasMore = snapshot.hasMoreHistory
+        historyError = nil
+        if !keepPosition { resetGraphPosition() }
     }
 
     func refreshAllRepositorySummaries() async {
@@ -439,7 +665,9 @@ final class AppViewModel: ObservableObject {
             AppSettings(
                 repositories: repositories,
                 selectedRepositoryID: selectedRepositoryID,
-                commitLimit: commitLimit
+                commitLimit: commitLimit,
+                showCheckpoints: showCheckpoints,
+                historyScope: historyScope
             )
         )
     }

@@ -48,7 +48,11 @@ final class GitCommandRunner {
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
     ]
 
-    func runGit(arguments: [String], timeout: TimeInterval = 6) async throws -> GitCommandResult {
+    /// Writing to a git process that already exited must surface as EPIPE, never as a fatal signal.
+    private static let ignoreSIGPIPE: Void = { signal(SIGPIPE, SIG_IGN) }()
+
+    func runGit(arguments: [String], stdin: String? = nil, timeout: TimeInterval = 6) async throws -> GitCommandResult {
+        _ = Self.ignoreSIGPIPE
         var lastLaunchError: Error?
 
         for executable in executables {
@@ -57,6 +61,7 @@ final class GitCommandRunner {
                     executable: executable.path,
                     arguments: arguments,
                     displayedArguments: arguments,
+                    stdin: stdin,
                     timeout: timeout
                 )
             } catch let error as GitCommandError {
@@ -77,6 +82,7 @@ final class GitCommandRunner {
         executable: String,
         arguments: [String],
         displayedArguments: [String],
+        stdin: String?,
         timeout: TimeInterval
     ) async throws -> GitCommandResult {
         try await withCheckedThrowingContinuation { continuation in
@@ -93,6 +99,8 @@ final class GitCommandRunner {
             let stderrPipe = Pipe()
             process.standardOutput = stdoutPipe
             process.standardError = stderrPipe
+            let stdinPipe = stdin == nil ? nil : Pipe()
+            process.standardInput = stdinPipe ?? FileHandle.nullDevice
 
             let output = GitOutputCollector()
             let readers = DispatchGroup()
@@ -143,6 +151,16 @@ final class GitCommandRunner {
 
             do {
                 try process.run()
+                if let stdinPipe, let stdin {
+                    // Revision lists can be large; feed them off-thread so a full pipe never blocks.
+                    let handle = stdinPipe.fileHandleForWriting
+                    // A git that exits early must fail the write (EPIPE), not kill the app.
+                    _ = fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1)
+                    DispatchQueue.global(qos: .utility).async {
+                        try? handle.write(contentsOf: Data(stdin.utf8))
+                        try? handle.close()
+                    }
+                }
                 DispatchQueue.global(qos: .utility).asyncAfter(
                     deadline: .now() + timeout,
                     execute: timeoutWorkItem
@@ -151,6 +169,7 @@ final class GitCommandRunner {
                 timeoutWorkItem.cancel()
                 try? stdoutPipe.fileHandleForWriting.close()
                 try? stderrPipe.fileHandleForWriting.close()
+                try? stdinPipe?.fileHandleForWriting.close()
                 completion.resume(.failure(GitCommandError.launchFailed(executable, error.localizedDescription)))
             }
         }

@@ -1,8 +1,9 @@
 import SwiftUI
 
+/// Dropdown card under the header listing every repository.
 struct RepositorySwitcherView: View {
     @ObservedObject var viewModel: AppViewModel
-    @Binding var isShowingSwitcher: Bool
+    var onClose: () -> Void
 
     var body: some View {
         ScrollView {
@@ -10,9 +11,7 @@ struct RepositorySwitcherView: View {
                 ForEach(viewModel.repositories) { repository in
                     Button {
                         viewModel.selectRepository(repository)
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            isShowingSwitcher = false
-                        }
+                        onClose()
                     } label: {
                         RepositoryRowView(
                             repository: repository,
@@ -25,8 +24,12 @@ struct RepositorySwitcherView: View {
             }
             .padding(.vertical, 4)
         }
-        .frame(maxHeight: 180)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .frame(width: 380)
+        .frame(maxHeight: min(CGFloat(viewModel.repositories.count) * 44 + 8, 280))
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+        .shadow(color: .black.opacity(0.22), radius: 12, y: 4)
     }
 }
 
@@ -35,11 +38,15 @@ private struct RepositoryRowView: View {
     var summary: RepositorySummary?
     var isSelected: Bool
 
+    @State private var isHovering = false
+
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                .foregroundColor(isSelected ? .accentColor : .secondary)
-                .frame(width: 18)
+            Image(systemName: "checkmark")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(TwigTheme.leaf)
+                .opacity(isSelected ? 1 : 0)
+                .frame(width: 14)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(repository.displayName)
@@ -58,15 +65,17 @@ private struct RepositoryRowView: View {
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .frame(maxWidth: 120, alignment: .trailing)
+                .frame(maxWidth: 110, alignment: .trailing)
 
             Text(summary?.statusText ?? "")
                 .font(.caption.monospaced().weight(.semibold))
-                .frame(width: 48, alignment: .trailing)
+                .foregroundStyle(summary?.errorMessage == nil ? Color.primary : TwigTheme.danger)
+                .frame(width: 40, alignment: .trailing)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 10)
+        .frame(height: 44)
         .contentShape(Rectangle())
-        .background(isSelected ? Color.accentColor.opacity(0.10) : Color.clear)
+        .background(isSelected ? TwigTheme.leaf.opacity(0.12) : (isHovering ? Color.primary.opacity(0.06) : Color.clear))
+        .onHover { isHovering = $0 }
     }
 }

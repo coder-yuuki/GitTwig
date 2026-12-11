@@ -45,8 +45,7 @@ struct SettingsView: View {
             Spacer()
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 12)
-        .background(TwigTheme.header)
+        .frame(height: TwigTheme.Bar.header)
     }
 
     private var content: some View {
@@ -87,7 +86,7 @@ struct SettingsView: View {
                     }
                     if let errorMessage = viewModel.errorMessage {
                         Text(errorMessage)
-                            .font(.caption).foregroundStyle(.red)
+                            .font(.caption).foregroundStyle(TwigTheme.danger)
                             .textSelection(.enabled)
                     }
                 case .general:
@@ -104,6 +103,14 @@ struct SettingsView: View {
                             )
                             Text("Number of commits loaded at a time. Scroll down to load more.")
                                 .font(.caption).foregroundStyle(.secondary)
+                            Divider()
+                            Toggle("Show AI checkpoints", isOn: Binding(
+                                get: { viewModel.showCheckpoints },
+                                set: { viewModel.setShowCheckpoints($0) }
+                            ))
+                            Text("Include snapshot commits saved by coding agents (T3, Codex, Claude…) in the graph. Same as the ◇ chip above the graph.")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }.padding(6)
                     } label: {
                         Label("Display", systemImage: "rectangle.grid.1x2").foregroundStyle(TwigTheme.sky)

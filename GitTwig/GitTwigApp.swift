@@ -29,12 +29,7 @@ struct GitTwigApp: App {
     var body: some Scene {
         MenuBarExtra {
             PopoverRootView(viewModel: viewModel)
-                .frame(width: 520, height: 640)
-                .onAppear {
-                    Task {
-                        await viewModel.refreshAll()
-                    }
-                }
+                .frame(width: 520, height: 680)
         } label: {
             MenuBarLabelView(viewModel: viewModel)
         }

@@ -29,7 +29,7 @@ struct EmptyStateView: View {
             if let errorMessage = viewModel.errorMessage {
                 Text(errorMessage)
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(TwigTheme.danger)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
             }
