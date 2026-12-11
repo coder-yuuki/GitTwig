@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-${MARKETING_VERSION:-0.2.1}}"
+VERSION="${1:-${MARKETING_VERSION:-0.3.0}}"
 VERSION="${VERSION#v}"
 TAG="v$VERSION"
 REPO="${GITHUB_REPOSITORY:-coder-yuuki/GitTwig}"

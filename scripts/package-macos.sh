@@ -4,7 +4,7 @@ set -euo pipefail
 APP_NAME="GitTwig"
 PRODUCT_NAME="GitTwig"
 BUNDLE_ID="${BUNDLE_ID:-dev.coderyuuki.GitTwig}"
-MARKETING_VERSION="${MARKETING_VERSION:-0.2.1}"
+MARKETING_VERSION="${MARKETING_VERSION:-0.3.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || printf '1')}"
 CONFIGURATION="${CONFIGURATION:-release}"
 DIST_DIR="${DIST_DIR:-dist}"
